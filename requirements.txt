@@ -1,0 +1,9 @@
+numpy==1.26.4
+scipy==1.13.1
+pandas>=2.2,<3
+statsmodels>=0.14,<1
+requests>=2.32,<3
+streamlit>=1.40,<2
+pyarrow>=14,<26
+plotly>=5.24,<7
+strands-agents[ollama]>=1.0,<2

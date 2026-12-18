@@ -1,0 +1,12 @@
+.venv/
+.tools/
+__pycache__/
+*.py[cod]
+.env
+*.sqlite3
+*.db
+data/models/
+data/stations/
+data/validation/
+work/
+.streamlit/secrets.toml
