@@ -8,17 +8,18 @@ Rabi Shield estimates the chance of a frost trigger from historical daily minimu
 
 ## Data honesty
 
-Open-Meteo historical temperatures are ERA5-family reanalysis values for a grid cell, not measurements from a station or a farmer's field. Reanalysis smooths extremes, and grass-level frost is often colder than 2 m air temperature. The trigger temperature is therefore a proxy index with basis risk. We will show this limitation in the UI and README.
+Open-Meteo historical temperatures are ERA5-family reanalysis values for a grid cell, not measurements from a station or a farmer's field. Reanalysis smooths extremes, and grass-level frost can be colder than 2 m air temperature. The trigger temperature is therefore a proxy index with basis risk. The app shows this limitation alongside the results.
 
-## Local-first plan
+## How it works
 
-1. Build and inspect the historical data and fitting pipeline.
-2. Implement the stochastic model and quote calculation.
-3. Add a local UI and a persistent local policy and payout ledger.
-4. Add the cold-wave simulation and verify that settlement is idempotent.
-5. Revisit a cloud adapter only if it is useful and explicitly configured.
+1. Historical daily minimum temperatures are fitted with a seasonal mean-reverting model and an extreme-value cold tail.
+2. A Monte Carlo quote estimates the chance of the contract's consecutive-night trigger, then applies the documented loading and expense formula.
+3. The Strands agent extracts the terms from a plain-English request and calls the deterministic quote tool. The user reviews and confirms terms before a local SQLite policy is created.
+4. The local oracle evaluates manual or simulated observations and writes a trace to the ledger. A separate scheduled monitor can fetch delayed historical reanalysis, but that source is not approved to authorize a payout.
 
-The local version will not require AWS credentials, deploy cloud resources, or call Bedrock. Strands Agents will connect to a locally hosted Ollama model. Weather history retrieval will use Open-Meteo; downloaded responses should be cached locally.
+## AWS and local inference
+
+Rabi Shield uses the open-source Strands Agents SDK from AWS. Agent inference runs locally through Ollama and Qwen; the current project does not deploy AWS services, use Bedrock, or require AWS credentials. Strands is the AWS component in this local-first version.
 
 ## Initial demo contract
 
@@ -31,15 +32,36 @@ These are starting demo terms from the project brief. They are not agronomic rec
 
 ## Development setup
 
-Python 3.12 or newer is needed. The current dependency ranges support standard 64-bit CPython 3.14 as well as 3.12 and 3.13. Create the project `.venv` and install the dependencies listed in `requirements.txt` before running the app. Ollama is installed project-locally under `.tools/ollama`; it is intentionally not added to the system PATH. Docker, AWS CLI, and SAM CLI are unnecessary for the local Strands path.
+Use 64-bit Python 3.12. The repository's declared dependencies were installed in a clean Python 3.12 environment and all 31 tests passed. Python 3.13 and 3.14 have not been verified yet. In PowerShell from the project folder, create the virtual environment and install the dependencies:
 
-The virtual environment isolates the project dependencies. Based on the laptop's 16 GB RAM and 6 GB NVIDIA VRAM, the selected starting model is `qwen2.5:3b-instruct` (about 1.9 GB in Ollama's library). We can move up only if tool-call quality needs it and the laptop handles the load comfortably.
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+```
+
+Install Ollama for Windows and place its executable at `.tools/ollama/ollama.exe`. The launcher downloads `qwen2.5:3b-instruct` into the ignored `data/models/` directory the first time it runs. The 3B model is the starting choice for a laptop with 16 GB RAM and 6 GB NVIDIA VRAM. Docker, AWS CLI, and SAM CLI are not needed for this local setup.
 
 ## Credits and third-party software
 
-RabiShield uses the external packages listed in `requirements.txt`, including Strands Agents, Streamlit, NumPy, SciPy, pandas, statsmodels, Requests, PyArrow, and Plotly. Their respective project and license details are available from the linked package repositories and distribution metadata.
+Rabi Shield is released under the [MIT License](LICENSE.md). Direct Python dependencies are listed in [`requirements.txt`](requirements.txt); their upstream projects and license identifiers are:
 
-Weather data sources: NOAA GHCN-Daily and Open-Meteo Historical Weather API.
+| Package | Project | Upstream license |
+| --- | --- | --- |
+| Strands Agents | [Python SDK](https://github.com/strands-agents/harness-sdk/tree/main/strands-py) | Apache-2.0 |
+| Streamlit | [streamlit/streamlit](https://github.com/streamlit/streamlit) | Apache-2.0 |
+| NumPy | [numpy/numpy](https://github.com/numpy/numpy) | BSD-3-Clause |
+| SciPy | [scipy/scipy](https://github.com/scipy/scipy) | BSD-3-Clause |
+| pandas | [pandas-dev/pandas](https://github.com/pandas-dev/pandas) | BSD-3-Clause |
+| statsmodels | [statsmodels/statsmodels](https://github.com/statsmodels/statsmodels) | BSD-3-Clause |
+| Requests | [psf/requests](https://github.com/psf/requests) | Apache-2.0 |
+| PyArrow | [apache/arrow](https://github.com/apache/arrow) | Apache-2.0 |
+| Plotly.py | [plotly/plotly.py](https://github.com/plotly/plotly.py) | MIT |
+
+Weather data sources: [NOAA GHCN-Daily](https://www.ncei.noaa.gov/products/land-based-station/global-historical-climatology-network-daily) and [Open-Meteo Historical Weather API](https://open-meteo.com/en/docs/historical-weather-api).
+
+AI coding assistance: OpenAI Codex was used for implementation and review.
 
 ## Fit local district parameters
 
@@ -121,7 +143,7 @@ See the [competition demo script](docs/demo_script.md) for a timed presenter flo
 
 ## Current status
 
-The project virtual environment and Python dependencies are installed. Historical data and fitted parameters are cached for all five demo districts. The Ollama runtime and Qwen model are stored locally and ignored by Git. The local Strands agent has produced a quote using the Monte Carlo pricing tool. For the demo Sikar contract, a 20,000-path quote was approximately 8.8% trigger probability and ₹727 gross premium; this is a model estimate, not an agronomic recommendation or a live insurance price.
+Historical data and fitted parameters are included for all five demo districts. The Python virtual environment, Ollama runtime, and Qwen model are installed locally and ignored by Git; the launcher downloads the model on first use. For the demo Sikar contract, a 20,000-path quote was approximately 8.8% trigger probability and ₹727 gross premium; this is a model estimate, not an agronomic recommendation or a live insurance price.
 
 | District | φ | κ / day | ξ | Tail mass | Winter exceedances |
 | --- | ---: | ---: | ---: | ---: | ---: |
