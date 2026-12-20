@@ -1,6 +1,6 @@
 # Rabi Shield
 
-Local-first prototype for parametric frost cover. For the hackathon requirement, we use the AWS open-source Strands Agents SDK with a local model; a live AWS deployment is optional for this path.
+Local-first prototype for parametric frost cover.
 
 ## What this prototype is for
 
@@ -61,7 +61,7 @@ Rabi Shield is released under the [MIT License](LICENSE.md). Direct Python depen
 
 Weather data sources: [NOAA GHCN-Daily](https://www.ncei.noaa.gov/products/land-based-station/global-historical-climatology-network-daily) and [Open-Meteo Historical Weather API](https://open-meteo.com/en/docs/historical-weather-api).
 
-AI coding assistance: OpenAI Codex was used for implementation and review.
+AI coding assistance: OpenAI Codex was used for review and documentation.
 
 ## Fit local district parameters
 
