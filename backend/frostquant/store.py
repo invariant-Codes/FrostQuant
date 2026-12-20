@@ -8,6 +8,8 @@ import os
 from pathlib import Path
 import sqlite3
 import uuid
+import json
+import math
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -55,6 +57,32 @@ def connect(path: str | Path = DATABASE_PATH) -> sqlite3.Connection:
             created_at TEXT NOT NULL,
             UNIQUE (policy_id, event_date, event_type, source)
         );
+        CREATE TABLE IF NOT EXISTS monitoring_runs (
+            run_id TEXT PRIMARY KEY,
+            started_at TEXT NOT NULL,
+            completed_at TEXT,
+            status TEXT NOT NULL,
+            dry_run INTEGER NOT NULL,
+            district_filter TEXT,
+            error_summary TEXT
+        );
+        CREATE TABLE IF NOT EXISTS monitoring_results (
+            result_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id TEXT NOT NULL REFERENCES monitoring_runs(run_id),
+            policy_id TEXT NOT NULL REFERENCES policies(policy_id),
+            district TEXT NOT NULL,
+            observation_date TEXT NOT NULL,
+            tmin REAL NOT NULL,
+            threshold_c REAL NOT NULL,
+            consecutive_nights INTEGER NOT NULL,
+            trigger_status TEXT NOT NULL,
+            weather_source TEXT NOT NULL,
+            data_type TEXT NOT NULL,
+            settlement_status TEXT NOT NULL,
+            retrieved_at TEXT NOT NULL,
+            provenance_json TEXT NOT NULL,
+            UNIQUE (run_id, policy_id, observation_date)
+        );
         CREATE INDEX IF NOT EXISTS idx_payout_events_policy
             ON payout_events(policy_id, event_date, event_type);
         """
@@ -64,6 +92,14 @@ def connect(path: str | Path = DATABASE_PATH) -> sqlite3.Connection:
         connection.execute("ALTER TABLE policies ADD COLUMN risk_loading_rate REAL NOT NULL DEFAULT 0.15")
     if "expense_ratio" not in policy_columns:
         connection.execute("ALTER TABLE policies ADD COLUMN expense_ratio REAL NOT NULL DEFAULT 0.10")
+    event_columns = {str(row["name"]) for row in connection.execute("PRAGMA table_info(payout_events)")}
+    for name, declaration in (
+        ("data_type", "TEXT NOT NULL DEFAULT 'manual_observation'"),
+        ("retrieved_at", "TEXT"),
+        ("provenance_json", "TEXT NOT NULL DEFAULT '{}'"),
+    ):
+        if name not in event_columns:
+            connection.execute(f"ALTER TABLE payout_events ADD COLUMN {name} {declaration}")
     return connection
 
 
@@ -139,6 +175,97 @@ def list_policies() -> list[dict[str, object]]:
     return [dict(row) for row in rows]
 
 
+def expire_policies(as_of: date) -> int:
+    """Mark contracts whose inclusive coverage window has ended as EXPIRED."""
+    with closing(connect()) as connection:
+        return connection.execute(
+            "UPDATE policies SET status='EXPIRED', updated_at=? WHERE status='ACTIVE' AND window_end < ?",
+            (_now(), as_of.isoformat()),
+        ).rowcount
+
+
+def start_monitoring_run(run_id: str, *, started_at: str, dry_run: bool, district: str | None) -> None:
+    with closing(connect()) as connection:
+        connection.execute(
+            "INSERT INTO monitoring_runs (run_id, started_at, status, dry_run, district_filter) VALUES (?, ?, 'RUNNING', ?, ?)",
+            (run_id, started_at, int(dry_run), district),
+        )
+
+
+def record_monitoring_result(result: dict[str, object]) -> None:
+    with closing(connect()) as connection:
+        connection.execute(
+            """INSERT INTO monitoring_results (
+                run_id, policy_id, district, observation_date, tmin, threshold_c,
+                consecutive_nights, trigger_status, weather_source, data_type,
+                settlement_status, retrieved_at, provenance_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(run_id, policy_id, observation_date) DO UPDATE SET
+                tmin=excluded.tmin, trigger_status=excluded.trigger_status,
+                settlement_status=excluded.settlement_status, retrieved_at=excluded.retrieved_at,
+                provenance_json=excluded.provenance_json""",
+            (result["run_id"], result["policy_id"], result["district"], result["observation_date"],
+             float(result["tmin_c"]), float(result["threshold_c"]), int(result["consecutive_nights"]),
+             result["trigger_status"], result["weather_source"], result["data_type"],
+             result["settlement_status"], result["retrieved_at"],
+             json.dumps(result.get("provenance", {}), ensure_ascii=False, sort_keys=True)),
+        )
+
+
+def finish_monitoring_run(
+    run_id: str, *, completed_at: str, status: str, errors: list[str]
+) -> None:
+    with closing(connect()) as connection:
+        connection.execute(
+            "UPDATE monitoring_runs SET completed_at=?, status=?, error_summary=? WHERE run_id=?",
+            (completed_at, status, json.dumps(errors, ensure_ascii=False), run_id),
+        )
+
+
+def recent_monitoring_results(limit: int = 200) -> list[dict[str, object]]:
+    if limit < 1:
+        raise ValueError("limit must be positive")
+    with closing(connect()) as connection:
+        rows = connection.execute(
+            """SELECT r.*, m.started_at, m.dry_run, m.status AS cycle_status
+               FROM monitoring_results r JOIN monitoring_runs m USING (run_id)
+               ORDER BY m.started_at DESC, r.observation_date DESC, r.policy_id
+               LIMIT ?""", (int(limit),),
+        ).fetchall()
+    results: list[dict[str, object]] = []
+    for row in rows:
+        item = dict(row)
+        try:
+            item["provenance"] = json.loads(str(item.pop("provenance_json")))
+        except (TypeError, json.JSONDecodeError):
+            item["provenance"] = {}
+        results.append(item)
+    return results
+
+
+def latest_monitoring_run() -> dict[str, object] | None:
+    with closing(connect()) as connection:
+        row = connection.execute(
+            "SELECT * FROM monitoring_runs ORDER BY started_at DESC LIMIT 1"
+        ).fetchone()
+    if row is None:
+        return None
+    result = dict(row)
+    try:
+        result["errors"] = json.loads(str(result.pop("error_summary"))) if result.get("error_summary") else []
+    except json.JSONDecodeError:
+        result["errors"] = []
+    return result
+
+
+def latest_successful_monitoring_run() -> dict[str, object] | None:
+    with closing(connect()) as connection:
+        row = connection.execute(
+            "SELECT * FROM monitoring_runs WHERE status='SUCCEEDED' ORDER BY started_at DESC LIMIT 1"
+        ).fetchone()
+    return dict(row) if row else None
+
+
 def ledger(policy_id: str) -> list[dict[str, object]]:
     with closing(connect()) as connection:
         rows = connection.execute(
@@ -151,18 +278,51 @@ def ledger(policy_id: str) -> list[dict[str, object]]:
     return [dict(row) for row in rows]
 
 
+def policy_observations(policy_id: str, source: str) -> list[dict[str, object]]:
+    """Return persisted observations from one provider for trigger continuation."""
+    with closing(connect()) as connection:
+        rows = connection.execute(
+            """SELECT event_date, tmin, source, data_type, retrieved_at, provenance_json
+               FROM payout_events WHERE policy_id=? AND event_type='OBS' AND source=?
+               ORDER BY event_date""", (policy_id, source),
+        ).fetchall()
+    values: list[dict[str, object]] = []
+    for row in rows:
+        item = dict(row)
+        item["provenance"] = json.loads(str(item.pop("provenance_json") or "{}"))
+        values.append(item)
+    return values
+
+
 def record_observation(
     policy_id: str,
     observation_date: str,
     tmin: float,
     source: str,
+    *,
+    data_type: str | None = None,
+    retrieved_at: str | None = None,
+    provenance: dict[str, object] | None = None,
 ) -> None:
     """Idempotently record or update an observation from one source."""
-    if source not in {"open-meteo", "manual", "simulated"}:
-        raise ValueError("source must be 'open-meteo', 'manual', or 'simulated'")
+    if not source or len(source) > 100:
+        raise ValueError("source must be a non-empty identifier of at most 100 characters")
     observed_day = date.fromisoformat(observation_date)
-    if not float("-80") <= float(tmin) <= float("70"):
+    if not math.isfinite(float(tmin)) or not float("-80") <= float(tmin) <= float("70"):
         raise ValueError("temperature is outside the supported Celsius range")
+    observation_type = data_type or {
+        "open-meteo": "historical_reanalysis",
+        "open-meteo-archive": "historical_reanalysis",
+        "manual": "manual_observation",
+        "simulated": "simulated_observation",
+    }.get(source, "weather_observation")
+    if observation_type not in {"historical_reanalysis", "forecast", "verified_observation", "manual_observation", "simulated_observation", "weather_observation"}:
+        raise ValueError("unsupported observation data_type")
+    retrieval_timestamp = retrieved_at or _now()
+    parsed_retrieval = datetime.fromisoformat(retrieval_timestamp.replace("Z", "+00:00"))
+    if parsed_retrieval.tzinfo is None:
+        raise ValueError("retrieved_at must include a timezone")
+    provenance_json = json.dumps(provenance or {}, ensure_ascii=False, sort_keys=True)
     connection = connect()
     try:
         connection.execute("BEGIN IMMEDIATE")
@@ -178,11 +338,15 @@ def record_observation(
             raise ValueError("observation date must be inside the policy window")
         connection.execute(
             """INSERT INTO payout_events
-                 (policy_id, event_date, event_type, tmin, source, created_at)
-               VALUES (?, ?, 'OBS', ?, ?, ?)
+                 (policy_id, event_date, event_type, tmin, source, created_at, data_type,
+                  retrieved_at, provenance_json)
+               VALUES (?, ?, 'OBS', ?, ?, ?, ?, ?, ?)
                ON CONFLICT(policy_id, event_date, event_type, source)
-               DO UPDATE SET tmin = excluded.tmin, created_at = excluded.created_at""",
-            (policy_id, observation_date, float(tmin), source, _now()),
+               DO UPDATE SET tmin = excluded.tmin, created_at = excluded.created_at,
+                 data_type = excluded.data_type, retrieved_at = excluded.retrieved_at,
+                 provenance_json = excluded.provenance_json""",
+            (policy_id, observation_date, float(tmin), source, _now(), observation_type,
+             retrieval_timestamp, provenance_json),
         )
         connection.execute("COMMIT")
     except Exception:
@@ -242,29 +406,53 @@ def _evaluate_rows(policy: dict[str, object], rows: list[sqlite3.Row]) -> dict[s
     }
 
 
-def evaluate_policy(policy_id: str) -> dict[str, object]:
+def evaluate_observations(policy: dict[str, object], observations: list[dict[str, object]]) -> dict[str, object]:
+    """Evaluate supplied observations with the same deterministic streak engine."""
+    rows = [
+        {"event_date": item["date"], "tmin": item["tmin_c"], "source": item.get("source", "weather")}
+        for item in observations
+    ]
+    return {"policy_id": str(policy["policy_id"]), **_evaluate_rows(policy, rows)}
+
+
+def evaluate_policy(policy_id: str, allowed_sources: set[str] | None = None) -> dict[str, object]:
     """Explain the current trigger state and show every in-window observation."""
     policy = get_policy(policy_id)
     if policy is None:
         raise ValueError(f"Unknown policy {policy_id!r}")
     with closing(connect()) as connection:
+        source_sql = ""
+        source_args: list[object] = []
+        if allowed_sources is not None:
+            if not allowed_sources:
+                return {"policy_id": policy_id, "status": policy["status"], **_evaluate_rows(policy, [])}
+            source_sql = f" AND source IN ({','.join('?' for _ in allowed_sources)})"
+            source_args = sorted(allowed_sources)
         rows = connection.execute(
             """SELECT event_date, tmin, source FROM payout_events
                WHERE policy_id = ? AND event_type = 'OBS'
-                 AND event_date BETWEEN ? AND ?
-               ORDER BY event_date,
-                 CASE source WHEN 'simulated' THEN 0 WHEN 'open-meteo' THEN 1 ELSE 2 END""",
-            (policy_id, policy["window_start"], policy["window_end"]),
+                 AND event_date BETWEEN ? AND ?"""
+            + source_sql +
+            """ ORDER BY event_date,
+                 CASE WHEN source='simulated' THEN 0
+                      WHEN source IN ('open-meteo','open-meteo-archive') THEN 1 ELSE 2 END""",
+            (policy_id, policy["window_start"], policy["window_end"], *source_args),
         ).fetchall()
     return {"policy_id": policy_id, "status": policy["status"], **_evaluate_rows(policy, rows)}
 
 
-def settle_policy(policy_id: str) -> dict[str, object]:
+def settle_policy(
+    policy_id: str,
+    *,
+    allowed_sources: set[str] | None = None,
+    payout_source: str = "oracle",
+    require_verified_observations: bool = False,
+) -> dict[str, object]:
     """Settle an ACTIVE policy when its consecutive-night trigger is met.
 
-    Simulated observations override live-source observations for the same date
-    in the demo. The status transition and payout ledger write share a single
-    SQLite transaction, so a retry cannot create a second payout.
+    Manual and simulated observations are the local demo's default permitted
+    settlement sources. Automated callers must pass an explicit allow-list.
+    The status transition and payout ledger write share one transaction.
     """
     connection = connect()
     try:
@@ -279,13 +467,23 @@ def settle_policy(policy_id: str) -> dict[str, object]:
             connection.execute("COMMIT")
             return {"policy_id": policy_id, "status": policy["status"], "paid": False}
 
+        settlement_sources = {"manual", "simulated"} if allowed_sources is None else set(allowed_sources)
+        if not settlement_sources:
+            connection.execute("COMMIT")
+            return {"policy_id": policy_id, "status": "ACTIVE", "paid": False, "triggered": False}
+        source_sql = f" AND source IN ({','.join('?' for _ in settlement_sources)})"
+        source_args: list[object] = sorted(settlement_sources)
+        if require_verified_observations:
+            source_sql += " AND data_type = 'verified_observation'"
         rows = connection.execute(
             """SELECT event_date, tmin, source FROM payout_events
                WHERE policy_id = ? AND event_type = 'OBS'
-                 AND event_date BETWEEN ? AND ?
-               ORDER BY event_date,
-                 CASE source WHEN 'simulated' THEN 0 WHEN 'open-meteo' THEN 1 ELSE 2 END""",
-            (policy_id, policy["window_start"], policy["window_end"]),
+                 AND event_date BETWEEN ? AND ?"""
+            + source_sql +
+            """ ORDER BY event_date,
+                 CASE WHEN source='simulated' THEN 0
+                      WHEN source IN ('open-meteo','open-meteo-archive') THEN 1 ELSE 2 END""",
+            (policy_id, policy["window_start"], policy["window_end"], *source_args),
         ).fetchall()
         evaluation = _evaluate_rows(policy, rows)
         trigger_date = evaluation["trigger_date"]
@@ -304,9 +502,9 @@ def settle_policy(policy_id: str) -> dict[str, object]:
                 """INSERT INTO payout_events
                      (policy_id, event_date, event_type, source, amount,
                       trigger_date, created_at)
-                   VALUES (?, ?, 'PAYOUT', 'oracle', ?, ?, ?)
+                   VALUES (?, ?, 'PAYOUT', ?, ?, ?, ?)
                    ON CONFLICT(policy_id, event_date, event_type, source) DO NOTHING""",
-                (policy_id, trigger_date, float(policy["sum_insured"]), trigger_date, timestamp),
+                (policy_id, trigger_date, payout_source, float(policy["sum_insured"]), trigger_date, timestamp),
             )
         connection.execute("COMMIT")
         return {

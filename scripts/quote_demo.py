@@ -15,7 +15,7 @@ from frostquant.quotes import quote_contract  # noqa: E402
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Price a FrostQuant demo contract")
+    parser = argparse.ArgumentParser(description="Price a Rabi Shield demo contract")
     parser.add_argument("--district", default="sikar")
     parser.add_argument("--start", default="2027-01-01")
     parser.add_argument("--end", default="2027-01-20")

@@ -1,10 +1,10 @@
-# FrostQuant
+# Rabi Shield
 
-Local-first prototype for parametric frost cover. The project brief is in `FrostQuant.docx`. For the hackathon requirement, we will use the AWS open-source Strands Agents SDK with a local model; a live AWS deployment is optional for this path.
+Local-first prototype for parametric frost cover. For the hackathon requirement, we use the AWS open-source Strands Agents SDK with a local model; a live AWS deployment is optional for this path.
 
 ## What this prototype is for
 
-FrostQuant estimates the chance of a frost trigger from historical daily minimum temperatures, gives a transparent premium estimate, and demonstrates policy settlement against recorded or simulated weather observations.
+Rabi Shield estimates the chance of a frost trigger from historical daily minimum temperatures, gives a transparent premium estimate, and demonstrates policy settlement against recorded or simulated weather observations.
 
 ## Data honesty
 
@@ -31,7 +31,7 @@ These are starting demo terms from the project brief. They are not agronomic rec
 
 ## Development setup
 
-Python 3.11 or newer is needed. This environment provides Python 3.12, and the project `.venv` has been created with the project dependencies. Ollama is installed project-locally under `.tools/ollama`; it is intentionally not added to the system PATH. Docker, AWS CLI, and SAM CLI are unnecessary for the local Strands path.
+Python 3.12 or newer is needed. The current dependency ranges support standard 64-bit CPython 3.14 as well as 3.12 and 3.13. Create the project `.venv` and install the dependencies listed in `requirements.txt` before running the app. Ollama is installed project-locally under `.tools/ollama`; it is intentionally not added to the system PATH. Docker, AWS CLI, and SAM CLI are unnecessary for the local Strands path.
 
 The virtual environment isolates the project dependencies. Based on the laptop's 16 GB RAM and 6 GB NVIDIA VRAM, the selected starting model is `qwen2.5:3b-instruct` (about 1.9 GB in Ollama's library). We can move up only if tool-call quality needs it and the laptop handles the load comfortably.
 
@@ -57,6 +57,21 @@ In PowerShell from the project folder, run:
 This starts an isolated Ollama service and then opens the Streamlit app. It selects an available local port, reads models from `data/models/`, and downloads the configured Qwen model there if it is missing. The model folder is ignored by Git, and Ollama cloud features are disabled for the local demo.
 
 For a headless local run, use `.\run_local.ps1 -Headless -Port 8501`. The optional `-EnableAgentApi` flag turns on Streamlit's local agent API for scripted UI inspection; it remains bound to `127.0.0.1`.
+
+## Automated frost monitoring
+
+The **Live oracle** view includes an operator dashboard, a dry-run control, recent per-policy observations, and deterministic trigger traces. A scheduled one-shot cycle can run without Streamlit:
+
+```powershell
+.\.venv\Scripts\python.exe -m backend.frostquant.monitor --dry-run
+.\.venv\Scripts\python.exe -m backend.frostquant.monitor --district sikar --live
+```
+
+Dry-run is the default and records only the monitoring audit. `--live` stores weather observations and evaluation results; it does not make the data settlement-approved. The default `open-meteo-archive` adapter retrieves daily `temperature_2m_min` from Open-Meteo Archive using the configured district coordinates and local calendar dates. These are delayed historical gridded reanalysis values, not verified station observations. The adapter waits five days by default (`FQ_WEATHER_ARCHIVE_DELAY_DAYS`), rechecks the latest seven days (`FQ_WEATHER_ARCHIVE_RECHECK_DAYS`), and times out after 12 seconds (`FQ_WEATHER_TIMEOUT_SECONDS`). It omits null temperatures, rejects malformed or out-of-range values, and caches identical district/date requests during each process run.
+
+Configure the provider with `FQ_WEATHER_PROVIDER=open-meteo-archive`. The archive host can be set with `FQ_OPEN_METEO_ARCHIVE_URL`, and a customer API key can be supplied with `FQ_OPEN_METEO_API_KEY`; keep the key in local environment configuration, not Git. Open-Meteo currently lists its Historical Weather API for the Professional plan or higher, so an account may need the customer endpoint and key. Provider adapters implement `WeatherProvider` in `backend/frostquant/weather_monitor.py`; adding an approved station feed requires an adapter that labels values `verified_observation` and preserves source, retrieval timestamp, timezone, and provenance. Automated settlement remains disabled unless `FQ_WEATHER_SETTLEMENT_SOURCES` explicitly lists that adapter's source ID. The Open-Meteo archive adapter always labels its data `historical_reanalysis`, so it cannot authorize an automatic payout even if its source ID is listed. Forecast observations can be displayed as warnings but are not inserted into the payout observation ledger.
+
+Schedule the one-shot command with Windows Task Scheduler or cron. For example, configure a recurring daily task to run `.\.venv\Scripts\python.exe` with arguments `-m backend.frostquant.monitor --live` and the project root as its working directory. Repeated runs are safe: observation rows are upserted by policy/date/source, and the existing single-transaction policy status change and unique payout event prevent duplicate settlement. The manual observation entry and simulated cold-wave controls remain available as local demo fallbacks.
 
 ## Demo flow
 
@@ -92,7 +107,7 @@ Run the local automated checks with the standard library test runner:
 python -m unittest discover -s tests -v
 ```
 
-The suite covers contract boundaries, seeded Monte Carlo repeatability, pricing formulas, copula correlation validity, winter-block bootstrap output, SQLite bind-to-payout idempotence, and an offline Streamlit render smoke test. It does not replace calibration, deployment, or full end-to-end monitoring tests.
+The suite covers contract boundaries, seeded Monte Carlo repeatability, pricing formulas, copula correlation validity, winter-block bootstrap output, SQLite bind-to-payout idempotence, mocked weather responses and failures, monitoring dry-run and settlement safety, duplicate cycles, and an offline Streamlit render smoke test. It does not replace calibration, deployment, or end-to-end validation against an approved settlement provider.
 
 The agent must gather the district, dates, threshold, consecutive nights, and insured amount; the tool applies deterministic bounds and pricing. The UI shows the extracted terms and requires an explicit confirmation before binding. The oracle lists each observation, its source, missing dates, temperature comparison, and consecutive-night count. Simulated observations remain labelled as simulated.
 
@@ -143,7 +158,7 @@ The **Risk & diagnostics** view compares each district's reanalysis grid with qu
 | Bathinda | Ganganagar | 104.2 km | 3,664 | +0.66 °C | 1.43 °C | 1.2% | 29 | 3.4% |
 | Hisar | Hissar | 2.3 km | 8,193 | +1.15 °C | 1.70 °C | 2.1% | 26 | 7.7% |
 
-Only Hisar and Churu have stations close to the district coordinate; Jaipur, Gwalior, and Ganganagar are over 100 km away. The station periods and completeness also differ. The 20-day mismatch counts are especially small and should not be read as stable local-risk estimates. Differences reflect the station/grid pair and its spatial separation, not a clean estimate of FrostQuant model error. All five comparisons can be refreshed with:
+Only Hisar and Churu have stations close to the district coordinate; Jaipur, Gwalior, and Ganganagar are over 100 km away. The station periods and completeness also differ. The 20-day mismatch counts are especially small and should not be read as stable local-risk estimates. Differences reflect the station/grid pair and its spatial separation, not a clean estimate of Rabi Shield model error. All five comparisons can be refreshed with:
 
 ```powershell
 python scripts\fetch_ghcnd_station.py IN019131301 --out data\stations\sikar-IN019131301.csv
@@ -158,6 +173,6 @@ python scripts\analyze_basis_risk.py bathinda data\stations\bathinda-IN019120700
 python scripts\analyze_basis_risk.py hisar data\stations\hisar-IN006031000.csv
 ```
 
-Exact-date matching is used; no missing station days are filled. NOAA GHCN-Daily is a quality-reviewed collection of station data with coverage varying by station; FrostQuant filters observations with non-empty quality flags. Open-Meteo describes its historical data as gridded weather-model/reanalysis data, so the two sources are intentionally shown as distinct measurement types. All stations measure standard station air temperature, not crop-level or grass temperature.
+Exact-date matching is used; no missing station days are filled. NOAA GHCN-Daily is a quality-reviewed collection of station data with coverage varying by station; Rabi Shield filters observations with non-empty quality flags. Open-Meteo describes its historical data as gridded weather-model/reanalysis data, so the two sources are intentionally shown as distinct measurement types. All stations measure standard station air temperature, not crop-level or grass temperature.
 
 Sources: [NOAA GHCN-Daily](https://www.ncei.noaa.gov/products/land-based-station/global-historical-climatology-network-daily) · [Open-Meteo historical weather documentation](https://open-meteo.com/en/docs/historical-weather-api).

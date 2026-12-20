@@ -1,11 +1,11 @@
-# FrostQuant competition demo script
+# Rabi Shield competition demo script
 
 **Target length:** 3–4 minutes  
 **Demo contract:** Sikar mustard, 1–20 January 2027, Tmin below 2 °C for 2 consecutive nights, sum insured ₹5,000.
 
 ## Before the demo
 
-1. From the project folder, start a clean local database for this run and launch FrostQuant:
+1. From the project folder, start a clean local database for this run and launch Rabi Shield:
 
    ```powershell
    $env:FQ_DB_PATH = (Join-Path $PWD 'work\competition-demo.sqlite3')
@@ -19,7 +19,7 @@
 
 ### 1. Problem and approach — 20 seconds
 
-> “A small grower may lose a crop after a short frost event, but ordinary insurance claims are slow to verify. FrostQuant explores a parametric cover: define a temperature index and consecutive-night trigger, estimate the risk, then show exactly how the payout rule works.”
+> “A small grower may lose a crop after a short frost event, but ordinary insurance claims are slow to verify. Rabi Shield explores a parametric cover: define a temperature index and consecutive-night trigger, estimate the risk, then show exactly how the payout rule works.”
 
 ### 2. Risk diagnostics — 45 seconds
 
@@ -59,7 +59,7 @@ Open **Live oracle** and select the newly bound policy. Click **Inject demo cold
 
 ### 5. Close — 15 seconds
 
-> “FrostQuant combines a transparent stochastic risk model, an AWS open-source agent framework, and an auditable local payout demo. The next validation milestone is denser local station and field-level temperature data so we can test the index against the temperatures crops actually experience.”
+> “Rabi Shield combines a transparent stochastic risk model, an AWS open-source agent framework, and an auditable local payout demo. The next validation milestone is denser local station and field-level temperature data so we can test the index against the temperatures crops actually experience.”
 
 ## Presenter notes
 

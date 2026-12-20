@@ -1,4 +1,4 @@
-"""Run the sample FrostQuant natural-language quote through Strands/Ollama."""
+"""Run the sample Rabi Shield natural-language quote through Strands/Ollama."""
 
 from __future__ import annotations
 

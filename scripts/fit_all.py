@@ -22,7 +22,7 @@ from frostquant.districts import DISTRICTS  # noqa: E402
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Fit FrostQuant model parameters")
+    parser = argparse.ArgumentParser(description="Fit Rabi Shield model parameters")
     parser.add_argument(
         "--districts",
         nargs="+",
