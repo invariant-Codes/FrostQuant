@@ -35,6 +35,12 @@ Python 3.12 or newer is needed. The current dependency ranges support standard 6
 
 The virtual environment isolates the project dependencies. Based on the laptop's 16 GB RAM and 6 GB NVIDIA VRAM, the selected starting model is `qwen2.5:3b-instruct` (about 1.9 GB in Ollama's library). We can move up only if tool-call quality needs it and the laptop handles the load comfortably.
 
+## Credits and third-party software
+
+RabiShield uses the external packages listed in `requirements.txt`, including Strands Agents, Streamlit, NumPy, SciPy, pandas, statsmodels, Requests, PyArrow, and Plotly. Their respective project and license details are available from the linked package repositories and distribution metadata.
+
+Weather data sources: NOAA GHCN-Daily and Open-Meteo Historical Weather API.
+
 ## Fit local district parameters
 
 Activate `.venv` in a PowerShell terminal, then run:
