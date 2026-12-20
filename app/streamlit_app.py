@@ -1,11 +1,14 @@
-"""Three-view local FrostQuant demo."""
+"""Three-view local Rabi Shield demo."""
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 import json
+import hashlib
+import importlib
 import sys
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -23,14 +26,24 @@ from frostquant.districts import DISTRICTS, get_district  # noqa: E402
 from frostquant.model import Params  # noqa: E402
 from frostquant.quotes import PARAM_DIR, quote_contract, threshold_sensitivity  # noqa: E402
 from frostquant import risk, store  # noqa: E402
+from frostquant.monitor import run_monitoring_cycle  # noqa: E402
 from fitting.data import history as load_history  # noqa: E402
 from fitting.validation import compare_station_basis_risk, score_forecasts, walk_forward_backtest  # noqa: E402
 from fitting.uncertainty import bootstrap_quote_probability  # noqa: E402
 
 
-st.set_page_config(page_title="FrostQuant", page_icon="❄️", layout="wide")
-st.title("❄️ FrostQuant")
-st.caption("Local frost-cover pricing prototype · India Winter Hacks")
+# Streamlit may rerun this file without restarting the process. Refresh an older
+# cached store module once so newly added monitoring helpers are available.
+if not all(hasattr(store, name) for name in (
+    "latest_monitoring_run", "latest_successful_monitoring_run",
+    "recent_monitoring_results", "start_monitoring_run",
+)):
+    importlib.reload(store)
+
+
+st.set_page_config(page_title="Rabi Shield", page_icon="❄️", layout="wide")
+st.title("❄️ Rabi Shield")
+st.caption("Local frost-cover pricing prototype")
 st.info(
     "Data honesty: historical Open-Meteo values are ERA5-family grid-cell reanalysis, "
     "not station or field thermometers. Grass-level frost can be colder than 2 m air "
@@ -61,6 +74,71 @@ def show_quote(quote: dict[str, object]) -> None:
     )
 
 
+def show_farmer_quote(quote: dict[str, object]) -> None:
+    """Show validated quote results in farmer-friendly language."""
+    st.markdown("### Your insurance quote")
+    with st.container(border=True):
+        first = st.columns(3)
+        first[0].metric("Insurance premium", f"₹{float(quote['gross_premium']):,.0f}")
+        first[1].metric("Potential payout", f"₹{float(quote['sum_insured']):,.0f}")
+        first[2].metric("Estimated frost-trigger chance", f"{float(quote['probability']):.1%}")
+        second = st.columns(3)
+        second[0].metric("Temperature trigger", f"Below {float(quote['threshold_c']):g} °C")
+        second[1].metric("Cold nights in a row", str(int(quote['consecutive_nights'])))
+        second[2].metric("Coverage period", f"{quote['start']} to {quote['end']}")
+        st.info(
+            f"Your cover can pay ₹{float(quote['sum_insured']):,.0f} if the daily minimum "
+            f"temperature is below {float(quote['threshold_c']):g} °C for "
+            f"{int(quote['consecutive_nights'])} nights in a row during this period. "
+            "A shorter cold spell does not meet the trigger. The temperature index uses "
+            "gridded weather data, which may differ from temperatures in your field."
+        )
+
+
+def quote_explanation_ui(quote: dict[str, object], namespace: str) -> None:
+    """Ask a quote-bound Strands explainer, cached for this exact quote."""
+    quote_key = hashlib.sha256(
+        json.dumps(quote, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()
+    st.markdown("#### Understand My Insurance")
+    with st.form(f"quote_explainer_form_{namespace}_{quote_key[:12]}"):
+        question = st.text_input(
+            "What would you like to understand?",
+            placeholder="For example: Why is my premium this high?",
+            key=f"quote_explainer_question_{namespace}_{quote_key[:12]}",
+        )
+        submitted = st.form_submit_button("Explain my quote")
+    if submitted and question.strip():
+        try:
+            from agent.quoter import make_quote_explainer
+
+            cached = st.session_state.get("quote_explainer")
+            if not cached or cached.get("quote_key") != quote_key:
+                cached = {"quote_key": quote_key, "agent": make_quote_explainer(quote)}
+                st.session_state["quote_explainer"] = cached
+            response = cached["agent"](question.strip())
+            st.session_state["quote_explanation_result"] = {
+                "quote_key": quote_key,
+                "question": question.strip(),
+                "answer": str(response),
+            }
+        except Exception as error:
+            st.session_state["quote_explanation_result"] = {
+                "quote_key": quote_key,
+                "error": str(error),
+            }
+    result = st.session_state.get("quote_explanation_result")
+    if result and result.get("quote_key") == quote_key:
+        if "error" in result:
+            st.warning(
+                "The explanation assistant is unavailable. Your quote and policy options still work. "
+                "Check that Ollama is running and the configured model is installed."
+            )
+        else:
+            st.markdown(f"**You asked:** {result['question']}")
+            st.write(result["answer"])
+
+
 def risk_view() -> None:
     st.subheader("Risk and model diagnostics")
     district = st.selectbox("District", sorted(DISTRICTS), key="risk_district")
@@ -68,6 +146,112 @@ def risk_view() -> None:
     if params is None:
         st.warning(f"No fit yet for {district.title()}. Run `python scripts/fit_all.py --districts {district}` from the project folder.")
         return
+
+    preset = get_district(district)
+    start, end = "2027-01-01", "2027-01-20"
+    st.markdown("### Frost-risk summary")
+    st.caption("This summary uses the dashboard's January 1–20, 2027 scenario. It is a statistical estimate, not a guaranteed forecast.")
+    config_cols = st.columns(3)
+    threshold = config_cols[0].slider(
+        "Trigger temperature (°C)", -2.0, 6.0, float(preset["t_star"]), 0.5,
+        key=f"risk_threshold_{district}",
+    )
+    k = config_cols[1].slider(
+        "Consecutive cold nights", 1, 5, int(preset["consecutive_nights"]),
+        key=f"risk_nights_{district}",
+    )
+    sum_insured = config_cols[2].number_input(
+        "Potential payout (₹)", min_value=1000, max_value=100000, value=5000, step=500,
+        key=f"risk_sum_insured_{district}",
+    )
+    evt_quote = price(params, start, end, threshold, k, paths=6000, seed=7)
+    gaussian_quote = price_gaussian(params, start, end, threshold, k, paths=6000, seed=7)
+    quote_pricing = risk.premium(float(evt_quote["probability"]), float(sum_insured))
+    probability_cols = st.columns(4)
+    probability_cols[0].metric("Selected district", district.title())
+    probability_cols[1].metric("Estimated trigger probability", f"{float(evt_quote['probability']):.1%}")
+    probability_cols[2].metric("Temperature threshold", f"Below {threshold:g} °C")
+    probability_cols[3].metric("Consecutive cold nights", str(k))
+    st.info(
+        f"For {district.title()}, the model estimates a {float(evt_quote['probability']):.1%} chance of the trigger "
+        f"being met from {start} to {end}. This is based on statistical simulations of historical gridded weather "
+        "patterns, not a prediction or guarantee for your farm."
+    )
+    risk_diagnostics: dict[str, object] = {
+        "district": district,
+        "coverage_period": {"start": start, "end": end},
+        "trigger_threshold_c": float(threshold),
+        "consecutive_nights": int(k),
+        "sum_insured_inr": float(sum_insured),
+        "estimated_trigger_probability": float(evt_quote["probability"]),
+        "monte_carlo_standard_error": float(evt_quote["standard_error"]),
+        "monte_carlo_paths": int(evt_quote["paths"]),
+        "gaussian_benchmark_probability": float(gaussian_quote["probability"]),
+        "premium_inr": quote_pricing["gross_premium"],
+        "expected_loss_inr": quote_pricing["expected_loss"],
+        "volatility_loading_inr": quote_pricing["risk_loading"],
+        "premium_loading_rate": risk.DEFAULT_RISK_LOADING,
+        "expense_allowance_rate": risk.DEFAULT_EXPENSE_RATIO,
+        "ou_persistence_phi": float(params.phi),
+        "mean_reversion_kappa_per_day": float(params.kappa),
+        "gpd_shape_xi": float(params.xi),
+        "cold_tail_mass": float(params.tail_mass),
+        "gpd_threshold_u": float(params.threshold_u),
+        "gpd_scale_beta": float(params.beta_gpd),
+        "method": "EVT/GPD innovation simulation; Gaussian result is a benchmark",
+        "data_source": "Open-Meteo ERA5-family grid-cell historical Tmin; not field measurements",
+    }
+
+    st.markdown("#### How the temperature threshold changes the estimate")
+    st.caption(
+        "The comparison varies the trigger threshold by ±1 °C around the value above. "
+        "All other terms, including the coverage dates, cold-night count, and payout, stay fixed."
+    )
+    sensitivity_key = json.dumps(
+        [district, start, end, float(threshold), int(k), float(sum_insured)], separators=(",", ":")
+    )
+    if st.button("Calculate threshold comparison", key=f"risk_sensitivity_run_{district}"):
+        try:
+            with st.spinner("Repricing nearby temperature thresholds…"):
+                rows = threshold_sensitivity(
+                    district, start, end, threshold, k, float(sum_insured), paths=4000,
+                )
+            st.session_state["risk_threshold_sensitivity"] = {
+                "key": sensitivity_key,
+                "rows": rows,
+            }
+        except (ValueError, OSError, RuntimeError) as error:
+            st.error(f"Threshold comparison could not be completed: {error}")
+    sensitivity_result = st.session_state.get("risk_threshold_sensitivity")
+    if sensitivity_result and sensitivity_result.get("key") == sensitivity_key:
+        rows = sensitivity_result["rows"]
+        probability_chart = go.Figure(go.Scatter(
+            x=[row["threshold_c"] for row in rows],
+            y=[row["probability"] for row in rows],
+            mode="lines+markers", name="Trigger probability",
+        ))
+        probability_chart.update_layout(
+            title="Estimated frost-trigger probability",
+            xaxis_title="Trigger temperature (°C)", yaxis_title="Probability",
+            yaxis_tickformat=".0%", height=320,
+        )
+        premium_chart = go.Figure(go.Scatter(
+            x=[row["threshold_c"] for row in rows],
+            y=[row["gross_premium"] for row in rows],
+            mode="lines+markers", name="Estimated premium",
+        ))
+        premium_chart.update_layout(
+            title="Estimated insurance premium",
+            xaxis_title="Trigger temperature (°C)", yaxis_title="Premium (₹)", height=320,
+        )
+        chart_cols = st.columns(2)
+        chart_cols[0].plotly_chart(probability_chart, width="stretch", alt="Trigger probability by temperature threshold")
+        chart_cols[1].plotly_chart(premium_chart, width="stretch", alt="Estimated premium by temperature threshold")
+        st.caption(
+            "A warmer threshold is easier to reach, so the estimated trigger chance and premium will generally rise. "
+            "Each point comes from the existing quote calculation; Monte Carlo results can vary slightly."
+        )
+        risk_diagnostics["threshold_sensitivity"] = rows
 
     top = st.columns(4)
     top[0].metric("OU persistence φ", f"{params.phi:.3f}")
@@ -122,12 +306,6 @@ def risk_view() -> None:
         st.plotly_chart(fig_tail, width="stretch", alt="Fitted cold-tail exceedance probability versus Gaussian benchmark")
 
     with right:
-        demo = get_district(district)
-        threshold = float(demo["t_star"])
-        k = int(demo["consecutive_nights"])
-        start, end = "2027-01-01", "2027-01-20"
-        evt_quote = price(params, start, end, threshold, k, paths=6000, seed=7)
-        gaussian_quote = price_gaussian(params, start, end, threshold, k, paths=6000, seed=7)
         ratio = evt_quote["probability"] / max(float(gaussian_quote["probability"]), 1 / 6000)
         st.markdown(
             f"**Default contract proof**  \n"
@@ -155,18 +333,16 @@ def risk_view() -> None:
 
     st.markdown("#### Cold-tail fit uncertainty")
     st.caption(
-        "Resample whole November–February seasons and refit the empirical/GPD innovation tail for the default "
-        "20-day contract. Seasonal mean, OU persistence, and variance stay fixed."
+        "Resample whole November–February seasons and refit the empirical/GPD innovation tail for the "
+        "selected trigger and coverage period. Seasonal mean, OU persistence, and variance stay fixed."
     )
-    uncertainty_key = f"tail_bootstrap_{district}"
+    uncertainty_key = f"tail_bootstrap_{district}_{threshold:g}_{k}"
     if st.button("Estimate probability uncertainty", key=f"run_{uncertainty_key}"):
         try:
             with st.spinner("Resampling winter seasons and refitting the cold tail…"):
                 frame = load_history(district)
                 uncertainty = bootstrap_quote_probability(
-                    frame, params, "2027-01-01", "2027-01-20",
-                    float(get_district(district)["t_star"]),
-                    int(get_district(district)["consecutive_nights"]),
+                    frame, params, start, end, threshold, k,
                     paths=4000, replicates=100,
                 )
                 st.session_state[uncertainty_key] = uncertainty
@@ -268,7 +444,7 @@ def risk_view() -> None:
     )
     station_template = "date,tmin_c\n"
     st.download_button(
-        "Download station CSV template", station_template, "frostquant_station_template.csv",
+        "Download station CSV template", station_template, "rabi_shield_station_template.csv",
         mime="text/csv", key=f"basis_template_{district}",
     )
     station_file = st.file_uploader("Station observations (CSV)", type=["csv"], key=f"basis_station_{district}")
@@ -342,6 +518,83 @@ def risk_view() -> None:
                              alt="Grid versus station frost-trigger outcome in complete contract windows")
         except (ValueError, KeyError, pd.errors.ParserError) as error:
             st.error(f"Could not compare station observations: {error}")
+
+    uncertainty = st.session_state.get(uncertainty_key)
+    if uncertainty:
+        risk_diagnostics["bootstrap_tail_fit_uncertainty"] = {
+            "interval_95": [float(uncertainty["ci_low"]), float(uncertainty["ci_high"])],
+            "bootstrap_median": float(uncertainty["bootstrap_median"]),
+            "winter_seasons": int(uncertainty["winter_seasons"]),
+            "replicates": int(uncertainty["replicates"]),
+            "monte_carlo_standard_error": float(uncertainty["monte_carlo_se"]),
+            "interpretation": "Conditional cold-tail fit sensitivity; mean, OU persistence and variance held fixed",
+        }
+    validation = st.session_state.get(f"walk_forward_{district}")
+    if validation:
+        _, validation_summary, _ = validation
+        validation_row = validation_summary.loc[validation_summary["district"] == district]
+        if not validation_row.empty:
+            row = validation_row.iloc[0]
+            risk_diagnostics["walk_forward_validation"] = {
+                "threshold_c": float(preset["t_star"]),
+                "consecutive_nights": int(preset["consecutive_nights"]),
+                "windows": int(row["windows"]),
+                "observed_triggers": int(row["trigger_count"]),
+                "observed_rate": float(row["observed_rate"]),
+                "brier_score": float(row["brier_score"]),
+                "brier_skill_vs_climatology": float(row["brier_skill_score"]),
+                "mean_forecast_probability": float(row["mean_forecast_probability"]),
+                "mean_monte_carlo_standard_error": float(row["mean_mc_se"]),
+                "source": "Retrospective gridded reanalysis walk-forward windows",
+            }
+
+    st.markdown("### Ask AI About Frost Risk")
+    st.caption(
+        "Ask about the selected district's model results. The assistant interprets the diagnostics shown here; "
+        "it does not forecast weather or calculate risk."
+    )
+    risk_context_key = hashlib.sha256(
+        json.dumps(risk_diagnostics, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()
+    with st.form(f"risk_explainer_form_{risk_context_key[:12]}"):
+        risk_question = st.text_input(
+            "Ask a question about this frost-risk estimate",
+            placeholder="For example: What does the cold-tail distribution mean?",
+            key=f"risk_explainer_question_{risk_context_key[:12]}",
+        )
+        ask_risk = st.form_submit_button("Explain these risk results")
+    if ask_risk and risk_question.strip():
+        try:
+            from agent.quoter import make_risk_explainer
+
+            cached_risk_agent = st.session_state.get("risk_explainer_agent")
+            if not cached_risk_agent or cached_risk_agent.get("key") != risk_context_key:
+                cached_risk_agent = {
+                    "key": risk_context_key,
+                    "agent": make_risk_explainer(risk_diagnostics),
+                }
+                st.session_state["risk_explainer_agent"] = cached_risk_agent
+            response = cached_risk_agent["agent"](risk_question.strip())
+            st.session_state["risk_explanation_result"] = {
+                "key": risk_context_key,
+                "question": risk_question.strip(),
+                "answer": str(response),
+            }
+        except Exception:
+            st.session_state["risk_explanation_result"] = {
+                "key": risk_context_key,
+                "error": True,
+            }
+    risk_answer = st.session_state.get("risk_explanation_result")
+    if risk_answer and risk_answer.get("key") == risk_context_key:
+        if risk_answer.get("error"):
+            st.warning(
+                "The risk explanation assistant is unavailable. The statistical dashboard still works. "
+                "Check that Ollama is running and the configured model is installed."
+            )
+        else:
+            st.markdown(f"**You asked:** {risk_answer['question']}")
+            st.write(risk_answer["answer"])
 
     st.divider()
     st.subheader("Portfolio tail risk and reserve")
@@ -468,16 +721,29 @@ def quote_view() -> None:
     left, right = st.columns([1, 1.1])
     with left:
         st.markdown("#### Manual contract")
-        district = st.selectbox("District", sorted(DISTRICTS), key="quote_district")
+        district = st.selectbox("Where is your farm located?", sorted(DISTRICTS), key="quote_district")
         preset = get_district(district)
-        start = st.date_input("Start date", date(2027, 1, 1), key="quote_start")
-        end = st.date_input(
-            "End date", date(2027, 1, 20), min_value=start,
-            max_value=start + timedelta(days=89), key="quote_end",
+        start = st.date_input(
+            "When should your insurance coverage begin?", date(2027, 1, 1), key="quote_start",
+            help="Choose the first day you want frost cover to start.",
         )
-        threshold = st.slider("Trigger threshold (°C)", -2.0, 6.0, float(preset["t_star"]), 0.5)
-        nights = st.slider("Consecutive nights", 1, 5, int(preset["consecutive_nights"]))
-        insured = st.number_input("Sum insured (₹)", min_value=1000, max_value=100000, value=5000, step=500)
+        end = st.date_input(
+            "When should your insurance coverage end?", date(2027, 1, 20), min_value=start,
+            max_value=start + timedelta(days=89), key="quote_end",
+            help="Coverage can last up to 90 days.",
+        )
+        threshold = st.slider(
+            "What minimum temperature should activate your insurance?",
+            -2.0, 6.0, float(preset["t_star"]), 0.5, help="The trigger applies when daily minimum temperature falls below this value.",
+        )
+        nights = st.slider(
+            "For how many consecutive cold nights should the condition hold?",
+            1, 5, int(preset["consecutive_nights"]), help="The cold nights must occur one after another.",
+        )
+        insured = st.number_input(
+            "How much insurance coverage do you need? (₹)", min_value=1000, max_value=100000,
+            value=5000, step=500, help="This is the potential payout if the trigger is met.",
+        )
         with st.expander("Pricing assumptions", expanded=False):
             loading = st.slider("Volatility loading", 0.0, 0.50, 0.15, 0.05, format="%.0f%%")
             expense_ratio = st.slider("Expense allowance", 0.0, 0.30, 0.10, 0.01, format="%.0f%%")
@@ -497,11 +763,31 @@ def quote_view() -> None:
             except (ValueError, OSError) as error:
                 st.session_state["manual_error"] = str(error)
 
+        existing_quote = st.session_state.get("manual_quote")
+        if existing_quote:
+            selected_terms = (
+                district.strip().lower(), start.isoformat(), end.isoformat(), float(threshold),
+                int(nights), float(insured), float(loading), float(expense_ratio),
+            )
+            quoted_terms = (
+                str(existing_quote["district"]), str(existing_quote["start"]), str(existing_quote["end"]),
+                float(existing_quote["threshold_c"]), int(existing_quote["consecutive_nights"]),
+                float(existing_quote["sum_insured"]), float(existing_quote["risk_loading_rate"]),
+                float(existing_quote["expense_ratio"]),
+            )
+            if selected_terms != quoted_terms:
+                st.session_state.pop("manual_quote", None)
+                st.session_state.pop("threshold_sensitivity", None)
+                st.info("Your selected terms changed. Price the contract again to see an updated quote.")
+
         if st.session_state.get("manual_error"):
             st.error(st.session_state["manual_error"])
         quote = st.session_state.get("manual_quote")
         if quote:
-            show_quote(quote)
+            show_farmer_quote(quote)
+            quote_explanation_ui(quote, "manual")
+            with st.expander("Technical quote details"):
+                show_quote(quote)
             if st.button("Show ±1 °C threshold sensitivity", key="show_threshold_sensitivity"):
                 st.session_state["threshold_sensitivity"] = threshold_sensitivity(
                     str(quote["district"]), str(quote["start"]), str(quote["end"]),
@@ -573,6 +859,8 @@ def quote_view() -> None:
         pending_quote = st.session_state.get("pending_agent_quote")
         if pending_quote:
             with st.container(border=True):
+                show_farmer_quote(pending_quote)
+                quote_explanation_ui(pending_quote, "agent")
                 st.markdown("#### Review the agent's proposed contract")
                 st.write(
                     f"{str(pending_quote['district']).title()} · {pending_quote['start']} to {pending_quote['end']} · "
@@ -589,8 +877,145 @@ def quote_view() -> None:
                     st.success(f"Confirmed and bound {policy['policy_id']} locally.")
 
 
+def automated_monitoring_view() -> None:
+    st.markdown("### Automated Frost Monitoring")
+    st.caption(
+        "Open-Meteo Archive supplies historical gridded reanalysis, not verified station observations. "
+        "It can show risk and trigger evidence, but stays pending verification and cannot authorize a payout."
+    )
+    policies = store.list_policies()
+    today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    active = [
+        policy for policy in policies
+        if policy["status"] == "ACTIVE"
+        and date.fromisoformat(str(policy["window_start"])) <= today
+        and date.fromisoformat(str(policy["window_end"])) >= today
+    ]
+    latest = store.latest_monitoring_run()
+    latest_success = store.latest_successful_monitoring_run()
+    recent = store.recent_monitoring_results(500)
+    latest_rows = [row for row in recent if latest_success and row["run_id"] == latest_success["run_id"]]
+    qualifying = {str(row["policy_id"]) for row in latest_rows if row["trigger_status"] == "TRIGGER_MET"}
+    pending = {
+        str(row["policy_id"]) for row in latest_rows
+        if row["settlement_status"] in {"PENDING_VERIFICATION", "DRY_RUN_PENDING_VERIFICATION"}
+    }
+    settlement_count = sum(
+        1 for policy in policies for event in store.ledger(str(policy["policy_id"]))
+        if event["event_type"] == "PAYOUT"
+    )
+    latest_observation = max((str(row["observation_date"]) for row in recent), default="—")
+    cards = st.columns(6)
+    cards[0].metric("Active policies monitored", len(active))
+    cards[1].metric("Districts monitored", len({str(policy["district"]) for policy in active}))
+    cards[2].metric("Latest successful cycle", str(latest_success["completed_at"]) if latest_success else "None")
+    cards[3].metric("Latest observation date", latest_observation)
+    cards[4].metric("Qualifying policies", len(qualifying))
+    cards[5].metric("Pending verification", len(pending))
+    st.caption(f"Recorded settlements in the local payout ledger: {settlement_count}.")
+    if latest and latest["status"] != "SUCCEEDED":
+        st.warning(
+            f"The most recent monitoring cycle is {latest['status'].lower()}. "
+            f"Details: {'; '.join(latest.get('errors', [])) or 'no additional error details'}"
+        )
+
+    controls = st.columns([1, 1, 1.2])
+    district_choice = controls[0].selectbox(
+        "District to monitor", ["All districts", *sorted(DISTRICTS)], key="monitor_district",
+    )
+    dry_run = controls[1].checkbox(
+        "Dry-run mode", value=True, key="monitor_dry_run",
+        help="Default on. Dry runs record a monitoring audit but do not store weather in policy observations or settle policies.",
+    )
+    if controls[2].button("Run monitoring now", type="primary", key="run_monitor_now"):
+        with st.spinner("Retrieving available daily weather and evaluating active policies…"):
+            try:
+                result = run_monitoring_cycle(
+                    district=None if district_choice == "All districts" else district_choice,
+                    dry_run=dry_run,
+                )
+                st.session_state["monitor_cycle_result"] = result
+                st.rerun()
+            except Exception as error:
+                st.error(f"Monitoring could not start: {error}")
+    result = st.session_state.get("monitor_cycle_result")
+    if result:
+        if result["errors"]:
+            st.warning(f"Monitoring finished with {len(result['errors'])} district error(s): " + "; ".join(result["errors"]))
+        else:
+            st.success(
+                f"Monitoring cycle {result['status'].lower()}: {result['policies_monitored']} active policies "
+                f"across {result['districts_monitored']} district(s); "
+                f"{len(result['qualifying_policy_ids'])} qualifying, "
+                f"{len(result['pending_verification_policy_ids'])} pending verification, "
+                f"{len(result['settled_policy_ids'])} newly settled."
+            )
+        if result["pending_verification_policy_ids"]:
+            st.info(
+                "A trigger pattern was found in this source, but it is not approved verified observation data. "
+                "No payout was authorized; review the cases against the policy's permitted evidence source."
+            )
+
+    st.markdown("#### Recent observations and trigger evaluation")
+    if recent:
+        display = pd.DataFrame(recent)
+        display = display.rename(columns={
+            "policy_id": "Policy ID", "district": "District", "observation_date": "Observation date",
+            "tmin": "Minimum temperature (°C)", "threshold_c": "Trigger threshold (°C)",
+            "consecutive_nights": "Consecutive qualifying nights", "trigger_status": "Trigger status",
+            "weather_source": "Weather source", "settlement_status": "Settlement status",
+        })
+        st.dataframe(
+            display[["Policy ID", "District", "Observation date", "Minimum temperature (°C)",
+                     "Trigger threshold (°C)", "Consecutive qualifying nights", "Trigger status",
+                     "Weather source", "Settlement status"]],
+            width="stretch", hide_index=True,
+            alt="Actual monitoring observations, deterministic trigger streaks, and settlement status",
+        )
+    else:
+        st.caption("No automated monitoring observations have been recorded yet.")
+
+    st.markdown("#### Ask AI About Weather Monitoring")
+    st.caption("The Strands assistant explains the latest database snapshot; it cannot fetch weather or change a trigger or payout.")
+    question = st.text_input("Question about monitoring", key="monitor_ai_question")
+    snapshot = {
+            "latest_cycle": latest_success,
+        "active_policies_in_coverage": [
+            {"policy_id": p["policy_id"], "district": p["district"], "window_start": p["window_start"],
+             "window_end": p["window_end"], "threshold_c": p["threshold_c"],
+             "consecutive_nights": p["consecutive_nights"], "status": p["status"]}
+            for p in active
+        ],
+        "latest_cycle_results": latest_rows[:100],
+    }
+    snapshot_key = hashlib.sha256(json.dumps(snapshot, sort_keys=True, default=str).encode()).hexdigest()
+    if st.button("Explain monitoring results", key="monitor_ai_ask", disabled=not question.strip()):
+        try:
+            from agent.quoter import make_monitoring_explainer, safe_monitoring_response
+
+            explainer = st.session_state.get("monitor_explainer")
+            if explainer is None or st.session_state.get("monitor_explainer_key") != snapshot_key:
+                explainer = make_monitoring_explainer(snapshot)
+                st.session_state["monitor_explainer"] = explainer
+                st.session_state["monitor_explainer_key"] = snapshot_key
+            with st.spinner("Explaining the latest monitoring results…"):
+                answer = safe_monitoring_response(explainer, question)
+            st.session_state["monitor_ai_answer"] = answer
+            st.session_state["monitor_ai_answer_key"] = snapshot_key
+        except Exception as error:
+            st.session_state["monitor_ai_answer"] = (
+                "The monitoring assistant is unavailable. Weather monitoring and deterministic trigger evaluation "
+                f"remain available. Details: {error}"
+            )
+            st.session_state["monitor_ai_answer_key"] = snapshot_key
+    if st.session_state.get("monitor_ai_answer") and st.session_state.get("monitor_ai_answer_key") == snapshot_key:
+        st.info(st.session_state["monitor_ai_answer"])
+
+
 def oracle_view() -> None:
     st.subheader("Local policy oracle")
+    automated_monitoring_view()
+    st.divider()
     policies = store.list_policies()
     if not policies:
         st.info("No local policies yet. Create one in the Quote view.")

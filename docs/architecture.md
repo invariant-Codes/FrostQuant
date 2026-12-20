@@ -1,4 +1,4 @@
-# FrostQuant local architecture
+# Rabi Shield local architecture
 
 ## Runtime and data flow
 
@@ -39,7 +39,7 @@ flowchart LR
 
 ## Boundaries
 
-- **The model does not set a price.** Strands extracts contract terms and calls a local deterministic quote tool. FrostQuant validates the values, runs the Monte Carlo model, and applies the documented premium formula.
+- **The model does not set a price.** Strands extracts contract terms and calls a local deterministic quote tool. Rabi Shield validates the values, runs the Monte Carlo model, and applies the documented premium formula.
 - **The user confirms agent terms before binding.** A quote is only a proposal until the user reviews the district, dates, trigger, and insured amount and selects the confirmation action.
 - **The oracle uses recorded values.** Missing days do not count as warm readings and reset a consecutive-night run. Simulated readings are marked in the ledger and the demo simulator overrides another source on the same date.
 - **Training and observation sources stay distinct.** Open-Meteo gridded reanalysis is used to fit and backtest the proxy model. NOAA GHCN-Daily station data are used only for a separate basis comparison; they are not silently merged into the fit.

@@ -1,2 +1,2 @@
-"""Core FrostQuant model package."""
+"""Core Rabi Shield model package."""
 
