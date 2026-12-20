@@ -1,10 +1,10 @@
-# Rabi Shield
+# Frost Quant
 
 Local-first prototype for parametric frost cover.
 
 ## What this prototype is for
 
-Rabi Shield estimates the chance of a frost trigger from historical daily minimum temperatures, gives a transparent premium estimate, and demonstrates policy settlement against recorded or simulated weather observations.
+FrostQuant or Rabi Shield estimates the chance of a frost trigger from historical daily minimum temperatures, gives a transparent premium estimate, and demonstrates policy settlement against recorded or simulated weather observations.
 
 ## Data honesty
 
@@ -19,7 +19,7 @@ Open-Meteo historical temperatures are ERA5-family reanalysis values for a grid 
 
 ## AWS and local inference
 
-Rabi Shield uses the open-source Strands Agents SDK from AWS. Agent inference runs locally through Ollama and Qwen; the current project does not deploy AWS services, use Bedrock, or require AWS credentials. Strands is the AWS component in this local-first version.
+FrostQuant uses the open-source Strands Agents SDK from AWS. Agent inference runs locally through Ollama and Qwen; the current project does not deploy AWS services, use Bedrock, or require AWS credentials. Strands is the AWS component in this local-first version.
 
 ## Initial demo contract
 
@@ -45,7 +45,7 @@ Install Ollama for Windows and place its executable at `.tools/ollama/ollama.exe
 
 ## Credits and third-party software
 
-Rabi Shield is released under the [MIT License](LICENSE.md). Direct Python dependencies are listed in [`requirements.txt`](requirements.txt); their upstream projects and license identifiers are:
+FrostQuant is released under the [MIT License](LICENSE.md). Direct Python dependencies are listed in [`requirements.txt`](requirements.txt); their upstream projects and license identifiers are:
 
 | Package | Project | Upstream license |
 | --- | --- | --- |
